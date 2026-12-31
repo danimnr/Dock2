@@ -6,7 +6,7 @@ mod motion;
 mod render;
 mod taskbar;
 
-use apps::{Pin, Window};
+use apps::{Pin, Switch, Window};
 use motion::{Magnify, Slot, Spring};
 use render::{Renderer, rect, rgba};
 use std::cell::RefCell;
@@ -46,6 +46,7 @@ const LINGER_MS: u128 = 500;
 enum Event {
     Move(f32, f32),
     Leave,
+    Press(f32, f32),
     Click(f32, f32),
     Middle(f32, f32),
     Menu(f32, f32),
@@ -80,13 +81,27 @@ struct Item {
     /// 0 to 1 while it makes room for itself.
     grow: Spring,
     launched: Option<Instant>,
+    /// When it was last clicked, for the feedback.
+    clicked: Option<Instant>,
 }
+
+/// How long the feedback after a click lasts, in seconds.
+const FEEDBACK: f32 = 0.7;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--guard") => return guard(args.get(2).and_then(|p| p.parse().ok()).unwrap_or(0)),
-        Some("--restore") => return taskbar::restore(),
+        Some("--restore") => {
+            // a dock that is still running would hide the taskbar again, with its way back already used up
+            unsafe {
+                if let Ok(running) = FindWindowW(w!("Dock2"), PCWSTR::null()) {
+                    _ = PostMessageW(Some(running), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+            }
+            return taskbar::restore();
+        }
         _ => {}
     }
     unsafe {
@@ -211,6 +226,8 @@ struct Dock {
     tuck: Spring,
     tucked: bool,
     touched: Instant,
+    /// The item the button is held down on.
+    pressed: Option<usize>,
 }
 
 impl Dock {
@@ -319,17 +336,17 @@ impl Dock {
                     (What::App { key: a, .. }, What::App { key: b, .. }) => a == b,
                     (a, b) => a == b,
                 });
-                let (grow, mut launched) = match same {
+                let (grow, mut launched, clicked) = match same {
                     Some(i) => {
                         let o = old.remove(i);
-                        (o.grow, o.launched)
+                        (o.grow, o.launched, o.clicked)
                     }
-                    None => (Spring::at(if first { 1.0 } else { 0.0 }), None),
+                    None => (Spring::at(if first { 1.0 } else { 0.0 }), None, None),
                 };
                 if matches!(&what, What::App { windows, .. } if !windows.is_empty()) {
                     launched = None; // it has arrived
                 }
-                Item { what, name, icon, grow, launched }
+                Item { what, name, icon, grow, launched, clicked }
             })
             .collect();
         true
@@ -346,7 +363,9 @@ impl Dock {
     }
 
     fn click(&mut self, index: usize, new: bool) {
+        let front = self.front;
         let item = &mut self.items[index];
+        item.clicked = Some(Instant::now());
         match &item.what {
             What::Start => keys(&[VK_LWIN]),
             What::QuickSettings => keys(&[VK_LWIN, VIRTUAL_KEY(b'A' as u16)]),
@@ -358,7 +377,11 @@ impl Dock {
                     apps::open(&item.icon);
                     item.launched = Some(Instant::now());
                 } else {
-                    apps::switch(windows, self.front);
+                    match apps::switch(windows, front) {
+                        Some(Switch::Minimise(window)) => apps::minimise(window),
+                        Some(Switch::Show(window)) => apps::show(window),
+                        None => {}
+                    }
                 }
             }
         }
@@ -430,6 +453,11 @@ impl Dock {
                 item.launched = None;
             }
             moving |= item.launched.is_some();
+            if item.clicked.is_some_and(|t| t.elapsed().as_secs_f32() > FEEDBACK) {
+                item.clicked = None;
+                moving = true; // one last picture, at rest
+            }
+            moving |= item.clicked.is_some();
             let width = if item.what == What::Divider { DIVIDER } else { ICON };
             self.widths.push(width * s * item.grow.x);
         }
@@ -460,9 +488,24 @@ impl Dock {
 
         let pointed = self.hovering.then(|| self.at(self.mouse, height - (MARGIN + PILL / 2.0) * s + drop)).flatten();
         for (i, (item, slot)) in self.items.iter().zip(&self.slots).enumerate() {
-            let size = ICON * s * slot.scale * item.grow.x;
-            let lift = item.launched.map_or(0.0, |t| motion::bounce(t.elapsed().as_secs_f32()) * BOUNCE * s);
-            let area = rect(slot.left, base - size - lift, size, size);
+            let full = ICON * s * slot.scale * item.grow.x;
+            let since = item.clicked.map(|t| t.elapsed().as_secs_f32());
+            // held down it shrinks; let go, it springs back and hops
+            let held = self.pressed == Some(i);
+            let squeeze = if held { 0.82 } else { since.map_or(1.0, motion::pop) };
+            let lift = match item.launched {
+                Some(t) => motion::bounce(t.elapsed().as_secs_f32()) * BOUNCE * s,
+                None => since.map_or(0.0, motion::hop) * BOUNCE * 0.7 * s,
+            };
+            let size = full * squeeze;
+            let area = rect(slot.left + (full - size) / 2.0, base - (full + size) / 2.0 - lift, size, size);
+            // a ring of light that spreads from the click
+            if let Some(t) = since.filter(|t| *t < 0.45 && item.what != What::Divider) {
+                let spread = t / 0.45;
+                let grow = (3.0 + 13.0 * (1.0 - (1.0 - spread).powi(3))) * s;
+                let ring = rect(area.left - grow, area.top - grow, size + grow * 2.0, size + grow * 2.0);
+                self.renderer.stroke(ring, size * 0.24 + grow, 2.0 * s * (1.0 - spread), rgba(ink, 0.7 * (1.0 - spread)));
+            }
             match &item.what {
                 What::Divider => {
                     let x = slot.left + slot.width / 2.0;
@@ -473,8 +516,9 @@ impl Dock {
                     let (square, gap) = (size * 0.21, size * 0.035);
                     let (cx, cy) = (area.left + size / 2.0, area.top + size / 2.0);
                     for (dx, dy) in [(-1.0, -1.0), (0.0, -1.0), (-1.0, 0.0), (0.0, 0.0)] {
-                        let x = cx + dx * (square + gap) + gap / 2.0 * (1.0 + 2.0 * dx) - gap / 2.0;
-                        let y = cy + dy * (square + gap) + gap / 2.0 * (1.0 + 2.0 * dy) - gap / 2.0;
+                        // two squares and the gap between them, around the middle
+                        let x = cx + dx * (square + gap) + gap / 2.0;
+                        let y = cy + dy * (square + gap) + gap / 2.0;
                         self.renderer.fill(rect(x, y, square, square), s, rgba(0xFFFFFF, 1.0));
                     }
                 }
@@ -489,6 +533,9 @@ impl Dock {
                 }
                 What::App { windows, .. } => {
                     self.renderer.icon(&item.icon, area);
+                    if held {
+                        self.renderer.fill(area, size * 0.24, rgba(0x000000, 0.22));
+                    }
                     if !windows.is_empty() {
                         let active = windows.contains(&self.front);
                         let dot = if active { 3.0 } else { 2.0 };
@@ -554,7 +601,8 @@ impl Dock {
             }
             // a maximised window fills the screen too, now that no space is reserved, but it is still a window
             let style = GetWindowLongPtrW(front, GWL_STYLE) as u32;
-            if IsZoomed(front).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0 {
+            // apps that draw their own title bar keep at least one of these; a borderless game keeps none
+            if IsZoomed(front).as_bool() && style & (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0) != 0 {
                 return false;
             }
             let mut r = RECT::default();
@@ -629,6 +677,7 @@ fn run(keep_taskbar: bool) -> windows::core::Result<()> {
         tuck: Spring::default(),
         tucked: false,
         touched: Instant::now(),
+        pressed: None,
     };
     unsafe {
         let square = DWMWCP_DONOTROUND;
@@ -666,8 +715,10 @@ fn run(keep_taskbar: bool) -> windows::core::Result<()> {
             draw = true;
             match event {
                 Event::Move(x, y) => (dock.mouse, dock.hovering) = (x, dock.over(y)),
-                Event::Leave => dock.hovering = false,
+                Event::Leave => (dock.hovering, dock.pressed) = (false, None),
+                Event::Press(x, y) => dock.pressed = dock.at(x, y),
                 Event::Click(x, y) => {
+                    dock.pressed = None;
                     if let Some(i) = dock.at(x, y) {
                         dock.click(i, false);
                     }
@@ -788,6 +839,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             push(Event::Move(at().0, at().1));
         }
         WM_MOUSELEAVE => push(Event::Leave),
+        WM_LBUTTONDOWN => push(Event::Press(at().0, at().1)),
         WM_LBUTTONUP => push(Event::Click(at().0, at().1)),
         WM_MBUTTONUP => push(Event::Middle(at().0, at().1)),
         WM_RBUTTONUP => push(Event::Menu(at().0, at().1)),

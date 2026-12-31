@@ -240,28 +240,33 @@ pub fn open(path: &str) {
     unsafe { ShellExecuteW(None, w!("open"), &path, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
 }
 
+pub enum Switch {
+    Minimise(HWND),
+    Show(HWND),
+}
+
 /// Click on a running app: bring it forward; if it already is, minimise; with several windows, go round them.
-pub fn switch(windows: &[isize], last_front: isize) {
+pub fn switch(windows: &[isize], last_front: isize) -> Option<Switch> {
     let handle = |h: isize| HWND(h as _);
     let front = windows.iter().position(|&w| w == last_front);
+    Some(match front {
+        Some(i) if windows.len() == 1 && !unsafe { IsIconic(handle(windows[i])) }.as_bool() => Switch::Minimise(handle(windows[i])),
+        Some(i) => Switch::Show(handle(windows[(i + 1) % windows.len()])),
+        None => Switch::Show(handle(*windows.first()?)),
+    })
+}
+
+/// Asynchronous calls, so that a hung app cannot hang the dock.
+pub fn minimise(window: HWND) {
+    unsafe { _ = ShowWindowAsync(window, SW_MINIMIZE) };
+}
+
+pub fn show(window: HWND) {
     unsafe {
-        let next = match front {
-            Some(i) if windows.len() == 1 && !IsIconic(handle(windows[i])).as_bool() => {
-                _ = ShowWindowAsync(handle(windows[i]), SW_MINIMIZE);
-                return;
-            }
-            Some(i) => windows[(i + 1) % windows.len()],
-            None => match windows.first() {
-                Some(&w) => w,
-                None => return,
-            },
-        };
-        let next = handle(next);
-        if IsIconic(next).as_bool() {
-            // asynchronous, so that a hung app cannot hang the dock
-            _ = ShowWindowAsync(next, SW_RESTORE);
+        if IsIconic(window).as_bool() {
+            _ = ShowWindowAsync(window, SW_RESTORE);
         }
-        _ = SetForegroundWindow(next);
+        _ = SetForegroundWindow(window);
     }
 }
 
