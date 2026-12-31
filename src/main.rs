@@ -24,11 +24,8 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, s, w};
-
-const APPBAR: u32 = WM_APP + 1;
 
 // sizes in pixels at 100% scaling
 const ICON: f32 = 50.0;
@@ -43,6 +40,8 @@ const LABEL: f32 = 28.0;
 /// The window is as tall as the highest thing it ever draws: a grown, bouncing icon and its name.
 const HEIGHT: f32 = MARGIN + PAD + ICON * MOST + BOUNCE + LABEL + 14.0;
 const PILL: f32 = ICON + PAD * 2.0;
+/// How long the dock stays up, over a window, after the mouse has left it.
+const LINGER_MS: u128 = 500;
 
 enum Event {
     Move(f32, f32),
@@ -51,7 +50,7 @@ enum Event {
     Middle(f32, f32),
     Menu(f32, f32),
     Quit,
-    /// Explorer started again: the taskbar is back and our reserved space is forgotten.
+    /// Explorer started again, and the taskbar with it.
     Explorer,
     Screen,
 }
@@ -70,6 +69,8 @@ enum What {
     Divider,
     QuickSettings,
     Notifications,
+    /// The safety button: close Dock2 and have the Windows taskbar back.
+    Exit,
 }
 
 struct Item {
@@ -206,6 +207,10 @@ struct Dock {
     region: RECT,
     pill: RECT,
     hidden: bool,
+    /// Slid out of the way of the window in front: 0 up, 1 down.
+    tuck: Spring,
+    tucked: bool,
+    touched: Instant,
 }
 
 impl Dock {
@@ -213,24 +218,33 @@ impl Dock {
         (HEIGHT * self.screen.scale).ceil() as i32
     }
 
-    /// Space the dock keeps free of maximised windows.
-    fn reserved(&self) -> i32 {
-        ((PILL + MARGIN * 1.5) * self.screen.scale).ceil() as i32
+    /// How far down the dock is right now.
+    fn drop(&self) -> f32 {
+        self.tuck.x * (PILL + MARGIN + 6.0) * self.screen.scale
     }
 
-    fn appbar(&self) -> APPBARDATA {
-        APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uCallbackMessage: APPBAR, ..Default::default() }
-    }
-
-    fn reserve(&self) {
-        let mut bar = self.appbar();
-        bar.uEdge = ABE_BOTTOM;
-        bar.rc = self.screen.area;
-        bar.rc.top = bar.rc.bottom - self.reserved();
+    /// Whether the window in front reaches where the dock sits. The dock reserves no space, so that windows
+    /// get the whole screen; it gets out of their way instead.
+    fn covered(&self) -> bool {
         unsafe {
-            SHAppBarMessage(ABM_QUERYPOS, &mut bar);
-            bar.rc.top = bar.rc.bottom - self.reserved();
-            SHAppBarMessage(ABM_SETPOS, &mut bar);
+            let front = GetForegroundWindow();
+            if front.is_invalid() || front == self.hwnd || !IsWindowVisible(front).as_bool() || IsIconic(front).as_bool() {
+                return false;
+            }
+            if is_desktop(front) {
+                return false;
+            }
+            let mut r = RECT::default();
+            // the frame as seen, without the invisible resize border around it
+            let size = size_of::<RECT>() as u32;
+            if DwmGetWindowAttribute(front, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as _, size).is_err()
+                && GetWindowRect(front, &mut r).is_err()
+            {
+                return false;
+            }
+            let area = self.screen.area;
+            let top = area.bottom - ((PILL + MARGIN) * self.screen.scale) as i32;
+            r.bottom > top && r.top < area.bottom && r.right > self.pill.left && r.left < self.pill.right
         }
     }
 
@@ -288,6 +302,7 @@ impl Dock {
         next.push((What::Divider, String::new(), String::new()));
         next.push((What::QuickSettings, "Ajustes rápidos".into(), String::new()));
         next.push((What::Notifications, "Notificaciones y calendario".into(), String::new()));
+        next.push((What::Exit, "Cerrar Dock2 y volver a la barra de Windows".into(), String::new()));
 
         let same_dock = next.len() == self.items.len()
             && next.iter().zip(&self.items).all(|((what, name, icon), o)| *what == o.what && *name == o.name && *icon == o.icon);
@@ -323,7 +338,7 @@ impl Dock {
     /// Which item is at a point of our window.
     fn at(&self, x: f32, y: f32) -> Option<usize> {
         let s = self.screen.scale;
-        let base = self.height() as f32 - (MARGIN + PAD) * s;
+        let base = self.height() as f32 - (MARGIN + PAD) * s + self.drop();
         let gap = GAP * s / 2.0;
         self.slots.iter().position(|slot| {
             x >= slot.left - gap && x <= slot.left + slot.width + gap && y >= base - ICON * s * slot.scale - PAD * s
@@ -337,6 +352,7 @@ impl Dock {
             What::QuickSettings => keys(&[VK_LWIN, VIRTUAL_KEY(b'A' as u16)]),
             What::Notifications => keys(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]),
             What::Divider => {}
+            What::Exit => unsafe { PostQuitMessage(0) },
             What::App { windows, .. } => {
                 if windows.is_empty() || new {
                     apps::open(&item.icon);
@@ -402,7 +418,9 @@ impl Dock {
         let s = self.screen.scale;
         let target = self.hovering as u8 as f32;
         self.hover.step(target, 18.0, dt);
-        let mut moving = !self.hover.still(target);
+        let down = self.tucked as u8 as f32;
+        self.tuck.step(down, 16.0, dt);
+        let mut moving = !self.hover.still(target) || !self.tuck.still(down);
         self.widths.clear();
         for item in &mut self.items {
             item.grow.step(1.0, 16.0, dt);
@@ -428,8 +446,9 @@ impl Dock {
 
         let height = self.height() as f32;
         let (left, right) = (first.left - PAD * s, last.left + last.width + PAD * s);
-        let pill = rect(left, height - (MARGIN + PILL) * s, right - left, PILL * s);
-        let base = height - (MARGIN + PAD) * s;
+        let drop = self.drop();
+        let pill = rect(left, height - (MARGIN + PILL) * s + drop, right - left, PILL * s);
+        let base = height - (MARGIN + PAD) * s + drop;
         let radius = 18.0 * s;
         self.shape(pill, radius);
 
@@ -439,7 +458,7 @@ impl Dock {
         let inset = rect(pill.left + 0.5, pill.top + 0.5, pill.right - pill.left - 1.0, pill.bottom - pill.top - 1.0);
         self.renderer.stroke(inset, radius, s, rgba(rim, if self.light { 0.75 } else { 0.22 }));
 
-        let pointed = self.hovering.then(|| self.at(self.mouse, height - (MARGIN + PILL / 2.0) * s)).flatten();
+        let pointed = self.hovering.then(|| self.at(self.mouse, height - (MARGIN + PILL / 2.0) * s + drop)).flatten();
         for (i, (item, slot)) in self.items.iter().zip(&self.slots).enumerate() {
             let size = ICON * s * slot.scale * item.grow.x;
             let lift = item.launched.map_or(0.0, |t| motion::bounce(t.elapsed().as_secs_f32()) * BOUNCE * s);
@@ -459,10 +478,14 @@ impl Dock {
                         self.renderer.fill(rect(x, y, square, square), s, rgba(0xFFFFFF, 1.0));
                     }
                 }
-                What::QuickSettings | What::Notifications => {
-                    self.renderer.fill(area, size * 0.24, rgba(ink, 0.10));
-                    let glyph = if item.what == What::QuickSettings { "\u{E713}" } else { "\u{EA8F}" };
-                    self.renderer.symbol(glyph, area, slot.scale, rgba(ink, 0.95));
+                What::QuickSettings | What::Notifications | What::Exit => {
+                    let (glyph, plate, colour) = match item.what {
+                        What::QuickSettings => ("\u{E713}", rgba(ink, 0.10), rgba(ink, 0.95)),
+                        What::Notifications => ("\u{EA8F}", rgba(ink, 0.10), rgba(ink, 0.95)),
+                        _ => ("\u{E7E8}", rgba(0xD93A3A, 0.90), rgba(0xFFFFFF, 1.0)),
+                    };
+                    self.renderer.fill(area, size * 0.24, plate);
+                    self.renderer.symbol(glyph, area, slot.scale, colour);
                 }
                 What::App { windows, .. } => {
                     self.renderer.icon(&item.icon, area);
@@ -495,8 +518,11 @@ impl Dock {
             right: self.screen.area.left + pill.right.round() as i32,
             bottom: top + pill.bottom.round() as i32,
         };
-        // at rest only the dock itself takes clicks; while hovered, also the room icons grow into
-        let region = if self.hover.x > 0.0 || self.items.iter().any(|i| i.launched.is_some()) {
+        // at rest only the dock itself takes clicks; while hovered, also the room icons grow into; and once
+        // out of the way, just the screen's edge under it, to call it back
+        let region = if self.tucked && self.tuck.x > 0.98 {
+            RECT { left: pill.left as i32, top: self.height() - 2, right: pill.right.ceil() as i32, bottom: self.height() }
+        } else if self.hover.x > 0.0 || self.items.iter().any(|i| i.launched.is_some()) {
             RECT { left: pill.left as i32 - 40, top: 0, right: pill.right as i32 + 40, bottom: self.height() }
         } else {
             RECT { left: pill.left as i32, top: pill.top as i32, right: pill.right.ceil() as i32, bottom: self.height() }
@@ -509,7 +535,8 @@ impl Dock {
             }
             if plate != self.pill {
                 self.pill = plate;
-                let (w, h) = (plate.right - plate.left, plate.bottom - plate.top);
+                // never past the bottom edge, where another screen may be
+                let (w, h) = (plate.right - plate.left, (plate.bottom.min(self.screen.area.bottom) - plate.top).max(0));
                 let round = (radius * 2.0) as i32;
                 _ = SetWindowPos(self.backdrop, Some(self.hwnd), plate.left, plate.top, w, h, SWP_NOACTIVATE);
                 SetWindowRgn(self.backdrop, Some(CreateRoundRectRgn(0, 0, w + 1, h + 1, round, round)), true);
@@ -517,14 +544,17 @@ impl Dock {
         }
     }
 
-    /// Out of the way while something fills the screen: a game, a video, a presentation.
+    /// Gone altogether while something fills the screen: a game, a video, a presentation.
     fn fullscreen(&self) -> bool {
         unsafe {
             let front = GetForegroundWindow();
-            let mut class = [0u16; 32];
-            let n = GetClassNameW(front, &mut class) as usize;
             // the desktop covers the screen too
-            if front.is_invalid() || matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW") {
+            if front.is_invalid() || is_desktop(front) {
+                return false;
+            }
+            // a maximised window fills the screen too, now that no space is reserved, but it is still a window
+            let style = GetWindowLongPtrW(front, GWL_STYLE) as u32;
+            if IsZoomed(front).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0 {
                 return false;
             }
             let mut r = RECT::default();
@@ -541,6 +571,12 @@ impl Dock {
             _ = ShowWindow(self.hwnd, how);
         }
     }
+}
+
+fn is_desktop(hwnd: HWND) -> bool {
+    let mut class = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW")
 }
 
 /// Presses keys together and lets them go, as if typed.
@@ -590,6 +626,9 @@ fn run(keep_taskbar: bool) -> windows::core::Result<()> {
         region: RECT::default(),
         pill: RECT::default(),
         hidden: false,
+        tuck: Spring::default(),
+        tucked: false,
+        touched: Instant::now(),
     };
     unsafe {
         let square = DWMWCP_DONOTROUND;
@@ -609,9 +648,6 @@ fn run(keep_taskbar: bool) -> windows::core::Result<()> {
         _ = ShowWindow(hwnd, SW_SHOWNA);
     }
     let hiding = !keep_taskbar && taskbar::hide();
-    let mut bar = dock.appbar();
-    unsafe { SHAppBarMessage(ABM_NEW, &mut bar) };
-    dock.reserve();
 
     let (mut last, mut checked, mut refreshed) = (Instant::now(), Instant::now(), Instant::now());
     let mut draw = true;
@@ -650,16 +686,12 @@ fn run(keep_taskbar: bool) -> windows::core::Result<()> {
                     if hiding {
                         taskbar::hide();
                     }
-                    let mut bar = dock.appbar();
-                    unsafe { SHAppBarMessage(ABM_NEW, &mut bar) };
-                    dock.reserve();
                 }
                 Event::Screen => {
                     dock.screen = self::screen();
                     if let Err(e) = dock.place() {
                         break 'run Err(e);
                     }
-                    dock.reserve();
                 }
             }
         }
@@ -694,6 +726,16 @@ fn run(keep_taskbar: bool) -> windows::core::Result<()> {
                 draw = true;
             }
         }
+        if dock.hovering {
+            dock.touched = Instant::now();
+        }
+        let away = !dock.hovering
+            && dock.touched.elapsed().as_millis() >= LINGER_MS
+            && dock.items.iter().all(|i| i.launched.is_none())
+            && dock.covered();
+        if away != dock.tucked {
+            (dock.tucked, draw) = (away, true);
+        }
         if draw && !dock.hidden {
             let dt = last.elapsed().as_secs_f32().min(0.05);
             last = Instant::now();
@@ -717,8 +759,6 @@ fn run(keep_taskbar: bool) -> windows::core::Result<()> {
             last = Instant::now();
         }
     };
-    let mut bar = dock.appbar();
-    unsafe { SHAppBarMessage(ABM_REMOVE, &mut bar) };
     result
 }
 
