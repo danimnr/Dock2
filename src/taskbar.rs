@@ -6,7 +6,10 @@
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Shell::{ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible, SW_HIDE, SW_SHOWNA, ShowWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ANIMATIONINFO, FindWindowW, IsWindowVisible, SPI_GETANIMATION, SPI_SETANIMATION, SW_HIDE, SW_SHOWNA, ShowWindow,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+};
 use windows::core::{PCWSTR, w};
 
 /// The folder for everything Dock2 keeps.
@@ -35,6 +38,32 @@ fn set_state(state: u32) {
     unsafe { SHAppBarMessage(ABM_SETSTATE, &mut data) };
 }
 
+/// Whether Windows animates windows as they are minimised and restored.
+pub fn animates() -> bool {
+    let mut info = ANIMATIONINFO { cbSize: size_of::<ANIMATIONINFO>() as u32, iMinAnimate: 0 };
+    let size = info.cbSize;
+    let into = Some(&mut info as *mut _ as _);
+    unsafe { _ = SystemParametersInfoW(SPI_GETANIMATION, size, into, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    info.iMinAnimate != 0
+}
+
+/// For this session only: nothing is written to the user's profile.
+fn set_animates(on: bool) {
+    let mut info = ANIMATIONINFO { cbSize: size_of::<ANIMATIONINFO>() as u32, iMinAnimate: on as i32 };
+    let size = info.cbSize;
+    let from = Some(&mut info as *mut _ as _);
+    unsafe { _ = SystemParametersInfoW(SPI_SETANIMATION, size, from, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+}
+
+/// Turns off Windows' own minimise animation, so that only ours is seen. Undone by `restore`.
+pub fn silence_animation() {
+    let Some(saved) = folder().map(|f| f.join("animation.state")) else { return };
+    if !saved.exists() && (!animates() || std::fs::write(&saved, "1").is_err()) {
+        return;
+    }
+    set_animates(false);
+}
+
 /// Hides the taskbar. False, with nothing changed, when the way back could not be written down.
 pub fn hide() -> bool {
     let Some(saved) = folder().map(|f| f.join("taskbar.state")) else { return false };
@@ -60,6 +89,12 @@ pub fn keep_hidden() {
 
 /// Puts the taskbar back the way it was. Safe to call at any time, any number of times.
 pub fn restore() {
+    if let Some(animation) = folder().map(|f| f.join("animation.state"))
+        && animation.exists()
+    {
+        set_animates(true);
+        _ = std::fs::remove_file(animation);
+    }
     let Some(saved) = folder().map(|f| f.join("taskbar.state")) else { return };
     let Ok(before) = std::fs::read_to_string(&saved) else { return };
     if let Some(taskbar) = window() {

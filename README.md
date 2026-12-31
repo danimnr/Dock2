@@ -7,6 +7,8 @@ Un dock para Windows 11 que ocupa el lugar de la barra de tareas. Compañero de 
 - Apps ancladas y abiertas, con aumento al pasar el ratón, nombre y punto de "abierta".
 - Clic: abrir, traer al frente o minimizar; con varias ventanas, pasa de una a otra.
 - Clic central: abrir otra ventana. Clic derecho: mantener o quitar del Dock, cerrar, salir.
+- Efecto lámpara al minimizar (desde el dock o desde la propia ventana) y al restaurar desde el dock. Mientras tanto se desactiva la animación de Windows.
+- Respuesta al pulsar: el icono se hunde, rebota y emite un anillo.
 - Botones de Inicio, ajustes rápidos y notificaciones.
 - Botón rojo de seguridad: cierra Dock2 y devuelve la barra de Windows.
 - Flota sobre el escritorio sin reservar espacio. Si la ventana activa lo pisaría, se esconde; vuelve al llevar el ratón al borde inferior.

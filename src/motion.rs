@@ -88,6 +88,17 @@ pub fn bounce(t: f32) -> f32 {
     (t / EACH * PI).sin().abs()
 }
 
+/// The size of a pressed-and-released icon, `t` seconds after letting go: a squeeze that springs back.
+pub fn pop(t: f32) -> f32 {
+    1.0 - 0.22 * (-7.0 * t).exp() * (17.0 * t).cos()
+}
+
+/// How high (0 to 1) an icon jumps to say "got it", `t` seconds after the click.
+pub fn hop(t: f32) -> f32 {
+    const UP: f32 = 0.34;
+    if t < UP { (t / UP * PI).sin() } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +144,13 @@ mod tests {
             layout(&widths, 8.0, 500.0, &magnify(mouse + 0.25, 1.0), &mut b);
             assert!(a.iter().zip(&b).all(|(a, b)| (a.left - b.left).abs() < 2.0), "jump at {mouse}");
         }
+    }
+
+    #[test]
+    fn click_feedback_dies_away_completely() {
+        assert!(pop(0.0) < 0.8 && pop(0.2) > 1.0, "squeezed, then springs past");
+        assert!((pop(0.8) - 1.0).abs() < 0.002);
+        assert_eq!((hop(0.0), hop(0.5)), (0.0, 0.0));
     }
 
     #[test]
