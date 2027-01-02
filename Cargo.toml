@@ -47,3 +47,6 @@ codegen-units = 1
 # the guard process restores the taskbar if we die
 panic = "abort"
 strip = true
+
+[build-dependencies]
+winresource = "0.1.34"
