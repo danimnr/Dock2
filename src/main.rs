@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod apps;
+mod autostart;
 mod motion;
 mod render;
 mod taskbar;
@@ -85,8 +86,8 @@ struct Item {
     clicked: Option<Instant>,
 }
 
-/// How long the feedback after a click lasts, in seconds.
-const FEEDBACK: f32 = 0.7;
+/// How long the feedback after a click lasts, in seconds: as long as the hop itself.
+const FEEDBACK: f32 = 0.34;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -393,6 +394,7 @@ impl Dock {
         const OPEN: usize = 2;
         const CLOSE: usize = 3;
         const QUIT: usize = 4;
+        const AUTOSTART: usize = 5;
         let app = index.and_then(|i| match &self.items[i].what {
             What::App { pin, windows, .. } => Some((*pin, windows.clone(), self.items[i].icon.clone())),
             _ => None,
@@ -408,6 +410,8 @@ impl Dock {
                 }
                 _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             }
+            let autostart_flags = MF_STRING | if autostart::enabled() { MF_CHECKED } else { MF_UNCHECKED };
+            _ = AppendMenuW(menu, autostart_flags, AUTOSTART, w!("Iniciar con Windows"));
             _ = AppendMenuW(menu, MF_STRING, QUIT, w!("Salir de Dock2 (Ctrl+Alt+Q)"));
             let mut at = POINT::default();
             _ = GetCursorPos(&mut at);
@@ -417,6 +421,7 @@ impl Dock {
             _ = DestroyMenu(menu);
             match (picked, app) {
                 (QUIT, _) => PostQuitMessage(0),
+                (AUTOSTART, _) => _ = autostart::set(!autostart::enabled()),
                 (OPEN, Some((_, _, path))) => apps::open(&path),
                 (CLOSE, Some((_, windows, _))) => windows.iter().for_each(|&w| apps::close(w)),
                 (PIN, Some((pin, windows, _))) => {
@@ -490,22 +495,15 @@ impl Dock {
         for (i, (item, slot)) in self.items.iter().zip(&self.slots).enumerate() {
             let full = ICON * s * slot.scale * item.grow.x;
             let since = item.clicked.map(|t| t.elapsed().as_secs_f32());
-            // held down it shrinks; let go, it springs back and hops
+            // held down it shrinks; let go, it springs straight back and gives a small bounce
             let held = self.pressed == Some(i);
-            let squeeze = if held { 0.82 } else { since.map_or(1.0, motion::pop) };
+            let squeeze = if held { 0.82 } else { 1.0 };
             let lift = match item.launched {
                 Some(t) => motion::bounce(t.elapsed().as_secs_f32()) * BOUNCE * s,
                 None => since.map_or(0.0, motion::hop) * BOUNCE * 0.7 * s,
             };
             let size = full * squeeze;
             let area = rect(slot.left + (full - size) / 2.0, base - (full + size) / 2.0 - lift, size, size);
-            // a ring of light that spreads from the click
-            if let Some(t) = since.filter(|t| *t < 0.45 && item.what != What::Divider) {
-                let spread = t / 0.45;
-                let grow = (3.0 + 13.0 * (1.0 - (1.0 - spread).powi(3))) * s;
-                let ring = rect(area.left - grow, area.top - grow, size + grow * 2.0, size + grow * 2.0);
-                self.renderer.stroke(ring, size * 0.24 + grow, 2.0 * s * (1.0 - spread), rgba(ink, 0.7 * (1.0 - spread)));
-            }
             match &item.what {
                 What::Divider => {
                     let x = slot.left + slot.width / 2.0;

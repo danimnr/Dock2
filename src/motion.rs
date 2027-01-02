@@ -82,15 +82,15 @@ pub fn layout(widths: &[f32], gap: f32, middle: f32, magnify: &Magnify, out: &mu
     out.iter_mut().for_each(|s| s.left += shift);
 }
 
-/// How high (0 to 1) a launching icon is, `t` seconds after the click.
+/// How high (0 to 1) a launching icon is, `t` seconds after the click: a few jumps, then it waits still
+/// for its window.
 pub fn bounce(t: f32) -> f32 {
     const EACH: f32 = 0.62;
+    const JUMPS: f32 = 3.0;
+    if t >= EACH * JUMPS {
+        return 0.0;
+    }
     (t / EACH * PI).sin().abs()
-}
-
-/// The size of a pressed-and-released icon, `t` seconds after letting go: a squeeze that springs back.
-pub fn pop(t: f32) -> f32 {
-    1.0 - 0.22 * (-7.0 * t).exp() * (17.0 * t).cos()
 }
 
 /// How high (0 to 1) an icon jumps to say "got it", `t` seconds after the click.
@@ -147,10 +147,16 @@ mod tests {
     }
 
     #[test]
-    fn click_feedback_dies_away_completely() {
-        assert!(pop(0.0) < 0.8 && pop(0.2) > 1.0, "squeezed, then springs past");
-        assert!((pop(0.8) - 1.0).abs() < 0.002);
-        assert_eq!((hop(0.0), hop(0.5)), (0.0, 0.0));
+    fn click_hop_is_a_single_small_bounce() {
+        assert_eq!(hop(0.0), 0.0);
+        assert!(hop(0.17) > 0.9, "up near the middle");
+        assert_eq!(hop(0.5), 0.0, "back down and done");
+    }
+
+    #[test]
+    fn launch_bounce_stops_after_a_few_jumps() {
+        assert!(bounce(0.1) > 0.0 && bounce(1.0) > 0.0, "still jumping early on");
+        assert_eq!(bounce(10.0), 0.0, "done bouncing, waits still");
     }
 
     #[test]
